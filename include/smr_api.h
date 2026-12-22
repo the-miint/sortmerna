@@ -99,6 +99,18 @@ typedef struct smr_config {
      * by two calls or handles at the same time. */
     const char *workdir;
 
+    /* A directory holding an index built by smr_index_build(), or NULL.
+     * Caller-owned; must outlive the context. When set, smr_index_load()
+     * and smr_run_seqs() load the index of their reference file from here
+     * and write nothing anywhere: the directory is only read, so it may be
+     * read-only and shared by any number of concurrent handles, and the
+     * results of each call are kept in memory. They fail with SMR_ERR_INDEX,
+     * building nothing, when the index files are missing or were built from
+     * a reference of another size or with another seed_win_len. workdir
+     * must then be NULL, and smr_run() and smr_index_load_seqs() refuse it
+     * (SMR_ERR_INVALID_CONFIG). */
+    const char *index_dir;
+
     /* Logging callback (optional, may be NULL for silent operation).
      * It receives the messages of the calling thread and of SortMeRNA's
      * worker threads, so it may run on a thread other than the caller's,
@@ -272,7 +284,8 @@ int smr_run_seqs(smr_context_t *ctx,
  *   - See smr_config_t.workdir. In addition, loading a handle writes a
  *     small placeholder reads file (placeholder_reads.fa) into the workdir
  *     to satisfy internal option parsing; it is never read for sequence
- *     data and stays in a caller-supplied workdir.
+ *     data and stays in a caller-supplied workdir. A handle loaded from
+ *     smr_config_t.index_dir has no workdir.
  *
  * Input format:
  *   - Each batch's format is derived from its own smr_seq_t[] contents: a
@@ -311,6 +324,22 @@ smr_index_t *smr_index_load(smr_context_t *ctx,
  */
 smr_index_t *smr_index_load_seqs(smr_context_t *ctx,
                                  const smr_seq_t *refs, int32_t num_refs);
+
+/*
+ * Build the index of the reference file ref_path into index_dir (created if
+ * missing) for smr_config_t.index_dir, with the context's seed_win_len.
+ * Writes only the index files: <index_dir>/<prefix>.kmer_<part>.dat,
+ * .bursttrie_<part>.dat, .pos_<part>.dat, .stats and .idx_stats.yaml, where
+ * prefix is named after the reference's file name, so a directory holds the
+ * indexes of differently named references side by side. Refuses
+ * (SMR_ERR_INVALID_CONFIG) when a file with that prefix exists already.
+ * When prefix_out is not NULL, the prefix path is copied there,
+ * NUL-terminated; a prefix_size too small for it is refused
+ * (SMR_ERR_INVALID_CONFIG) before anything is built. Returns SMR_OK, or an
+ * error code with the context error set.
+ */
+int smr_index_build(smr_context_t *ctx, const char *ref_path, const char *index_dir,
+                    char *prefix_out, uint64_t prefix_size);
 
 /*
  * Align an in-memory batch of query sequences against a pre-loaded index.

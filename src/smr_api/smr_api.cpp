@@ -43,6 +43,10 @@
  * inside the extern "C" function bodies. */
 using namespace sortmerna;
 
+namespace sortmerna {
+std::string string_hash(const std::string& val); // util.cpp
+}
+
 /* stringification helpers for version macros */
 #define SMR_STRINGIFY2(x) #x
 #define SMR_STRINGIFY(x) SMR_STRINGIFY2(x)
@@ -390,6 +394,96 @@ static std::vector<std::string> build_argv(
     return args;
 }
 
+/* The index file name prefix the Index constructor derives for ref_path in
+ * index_dir (index.cpp): a hash of the reference's file name. */
+static std::string index_prefix(const std::string &ref_path, const std::string &index_dir) {
+    auto base = std::filesystem::path(ref_path).filename().generic_string();
+    return (std::filesystem::path(index_dir) / string_hash(base)).generic_string();
+}
+
+/* Suffixes of the files of a one-part index, the ones Index and Refstats read. */
+static const char *const k_index_suffixes[] = {".kmer_0.dat", ".bursttrie_0.dat", ".pos_0.dat", ".stats"};
+
+/*
+ * argv for a handle on the index of ref_path in index_dir (config.index_dir)
+ * or for building it there. Runopts creates each directory it is given that
+ * is missing; every one here is index_dir itself, so it creates none, and
+ * nothing is opened in it but the index. The reads file option is required
+ * and only checked to be a non-empty readable file: the reference stands in,
+ * so no placeholder is written. Reads come from memory.
+ */
+static std::vector<std::string> read_only_argv(const smr_config_t &cfg, const std::string &ref_path,
+                                               const std::string &index_dir) {
+    const char *refs[] = {ref_path.c_str()};
+    auto args = build_argv(cfg, refs, 1, refs, 1, index_dir);
+    args.push_back("--idx-dir");
+    args.push_back(index_dir);
+    args.push_back("--kvdb");
+    args.push_back(index_dir);
+    return args;
+}
+
+/*
+ * Check that index_dir holds the one-part index of ref_path for
+ * cfg.seed_win_len, by the files' presence and the reference size and window
+ * length the .stats file records (indexdb.cpp writes it). The index is only
+ * named after the reference's file name, so without this check a missing
+ * index would be built and another reference's index loaded. Returns false
+ * with the context error set.
+ */
+static bool check_index(smr_context *ctx, const char *ref_path, const char *index_dir) {
+    const std::string prefix = index_prefix(ref_path, index_dir);
+    for (const char *sfx : k_index_suffixes) {
+        std::string f = prefix + sfx;
+        if (!file_exists(f.c_str()) || file_is_empty(f.c_str())) {
+            set_error(ctx, SMR_ERR_INDEX,
+                      "index file %s is missing or empty: %s has no index in %s (expected prefix %s); "
+                      "build it with smr_index_build",
+                      f.c_str(), ref_path, index_dir, prefix.c_str());
+            return false;
+        }
+    }
+
+    const std::string stats_path = prefix + ".stats";
+    std::ifstream stats(stats_path, std::ios::binary);
+    uint64_t ref_size = 0;
+    uint32_t name_len = 0;
+    stats.read(reinterpret_cast<char *>(&ref_size), sizeof(ref_size));
+    stats.read(reinterpret_cast<char *>(&name_len), sizeof(name_len));
+    stats.seekg(name_len + sizeof(double) * 4 + sizeof(uint64_t), std::ios::cur);
+    uint32_t win_len = 0;
+    uint64_t num_seq = 0;
+    uint16_t num_parts = 0;
+    stats.read(reinterpret_cast<char *>(&win_len), sizeof(win_len));
+    stats.read(reinterpret_cast<char *>(&num_seq), sizeof(num_seq));
+    stats.read(reinterpret_cast<char *>(&num_parts), sizeof(num_parts));
+    if (!stats) {
+        set_error(ctx, SMR_ERR_INDEX, "index file %s is truncated", stats_path.c_str());
+        return false;
+    }
+
+    std::error_code ec;
+    uint64_t have_size = std::filesystem::file_size(ref_path, ec);
+    if (ec || have_size != ref_size) {
+        set_error(ctx, SMR_ERR_INDEX,
+                  "index %s was built from a %llu-byte reference, but %s has %llu bytes: "
+                  "it is the index of another reference with the same file name; rebuild it",
+                  prefix.c_str(), (unsigned long long)ref_size, ref_path, (unsigned long long)have_size);
+        return false;
+    }
+    if (win_len != ctx->config.seed_win_len) {
+        set_error(ctx, SMR_ERR_INDEX, "index %s was built with seed_win_len %u, not %u",
+                  prefix.c_str(), win_len, ctx->config.seed_win_len);
+        return false;
+    }
+    if (num_parts != 1) {
+        set_error(ctx, SMR_ERR_NOT_IMPLEMENTED, "index %s has %u parts; a handle loads a one-part index",
+                  prefix.c_str(), (unsigned)num_parts);
+        return false;
+    }
+    return true;
+}
+
 /*
  * Build a CIGAR string from an s_align2's packed cigar vector + read coords.
  * Matches the format produced by report_blast.cpp.
@@ -634,6 +728,10 @@ int smr_run(smr_context_t *ctx,
         set_error(ctx, SMR_ERR_INVALID_CONFIG, "read_paths is NULL or num_reads <= 0");
         return SMR_ERR_INVALID_CONFIG;
     }
+    if (ctx->config.index_dir) {
+        set_error(ctx, SMR_ERR_INVALID_CONFIG, "smr_run does not take index_dir");
+        return SMR_ERR_INVALID_CONFIG;
+    }
 
     /* validate file existence */
     for (int32_t i = 0; i < num_refs; i++) {
@@ -776,6 +874,9 @@ struct smr_index {
     std::vector<std::string> ref_path_storage;
     std::string workdir;
     bool workdir_is_temp;
+    /* Loaded from config.index_dir: no workdir, an in-memory kvdb, and
+     * nothing is written or removed anywhere. */
+    bool read_only;
 
     std::unique_ptr<Runopts> opts;
     std::unique_ptr<KeyValueDatabase> kvdb;
@@ -959,6 +1060,9 @@ static smr_index_t *new_handle(smr_context_t *ctx) {
     }
     idx->ctx = ctx;
     idx->index_loaded = false;
+    idx->read_only = (ctx->config.index_dir != nullptr);
+    idx->workdir_is_temp = false;
+    if (idx->read_only) return idx;
 
     idx->workdir_is_temp = (ctx->config.workdir == nullptr);
     if (!idx->workdir_is_temp) {
@@ -987,22 +1091,28 @@ static smr_index_t *load_handle(smr_index_t *idx, const std::string &ref_path) {
     LogRouteGuard loguard(ctx->config.log_callback, ctx->config.log_user_data);
 
     try {
-        /* Write a FASTA placeholder_reads file for Runopts. The real reads
-         * come via in-memory Readfeed at each with_index call; this file is
-         * never read for sequence data. See header "Input format" note. */
-        std::string placeholder_reads = idx->workdir + "/placeholder_reads.fa";
-        {
-            std::ofstream ofs(placeholder_reads);
-            ofs << ">placeholder\nA\n";
-        }
-        const char *dummy_read_paths[] = { placeholder_reads.c_str() };
-
         std::vector<const char *> ref_ptrs;
         ref_ptrs.reserve(idx->ref_path_storage.size());
         for (auto &s : idx->ref_path_storage) ref_ptrs.push_back(s.c_str());
 
-        auto args = build_argv(ctx->config, ref_ptrs.data(), (int32_t)ref_ptrs.size(),
-                               dummy_read_paths, 1, idx->workdir);
+        std::vector<std::string> args;
+        if (idx->read_only) {
+            args = read_only_argv(ctx->config, ref_path, ctx->config.index_dir);
+            args.push_back("--index");
+            args.push_back("0"); /* never build: check_index has vetted it */
+        } else {
+            /* Write a FASTA placeholder_reads file for Runopts. The real reads
+             * come via in-memory Readfeed at each with_index call; this file is
+             * never read for sequence data. See header "Input format" note. */
+            std::string placeholder_reads = idx->workdir + "/placeholder_reads.fa";
+            {
+                std::ofstream ofs(placeholder_reads);
+                ofs << ">placeholder\nA\n";
+            }
+            const char *dummy_read_paths[] = { placeholder_reads.c_str() };
+            args = build_argv(ctx->config, ref_ptrs.data(), (int32_t)ref_ptrs.size(),
+                              dummy_read_paths, 1, idx->workdir);
+        }
         std::vector<char*> argv_ptrs;
         for (auto &a : args) argv_ptrs.push_back(const_cast<char*>(a.c_str()));
         argv_ptrs.push_back(nullptr);
@@ -1019,9 +1129,13 @@ static smr_index_t *load_handle(smr_index_t *idx, const std::string &ref_path) {
             idx->opts->is_library_mode = true;
 
             idx->index.reset(new Index(*idx->opts));
-            /* fresh kvdb; smr_index_free removes it */
-            clear_kvdb(idx->opts->kvdbdir);
-            idx->kvdb.reset(new KeyValueDatabase(idx->opts->kvdbdir.string()));
+            if (idx->read_only) {
+                idx->kvdb.reset(new KeyValueDatabase());
+            } else {
+                /* fresh kvdb; smr_index_free removes it */
+                clear_kvdb(idx->opts->kvdbdir);
+                idx->kvdb.reset(new KeyValueDatabase(idx->opts->kvdbdir.string()));
+            }
 
             /* Library-mode Refstats needs no reads: it uses the raw
              * reference size and zeroes the minimal SW score. */
@@ -1099,6 +1213,14 @@ smr_index_t *smr_index_load(smr_context_t *ctx,
         }
     }
 
+    if (ctx->config.index_dir) {
+        if (ctx->config.workdir) {
+            set_error(ctx, SMR_ERR_INVALID_CONFIG, "index_dir and workdir are exclusive");
+            return nullptr;
+        }
+        if (!check_index(ctx, ref_paths[0], ctx->config.index_dir)) return nullptr;
+    }
+
     smr_index_t *idx = new_handle(ctx);
     if (!idx) return nullptr;
     return load_handle(idx, ref_paths[0]);
@@ -1107,6 +1229,11 @@ smr_index_t *smr_index_load(smr_context_t *ctx,
 smr_index_t *smr_index_load_seqs(smr_context_t *ctx,
                                  const smr_seq_t *refs, int32_t num_refs) {
     if (!ctx) return nullptr;
+    if (ctx->config.index_dir) {
+        set_error(ctx, SMR_ERR_INVALID_CONFIG,
+                  "smr_index_load_seqs does not take index_dir: an index is named after a reference file");
+        return nullptr;
+    }
     if (validate_refs(ctx, refs, num_refs) != SMR_OK) return nullptr;
 
     smr_index_t *idx = new_handle(ctx);
@@ -1123,6 +1250,76 @@ smr_index_t *smr_index_load_seqs(smr_context_t *ctx,
         return nullptr;
     }
     return load_handle(idx, ref_path);
+}
+
+int smr_index_build(smr_context_t *ctx, const char *ref_path, const char *index_dir,
+                    char *prefix_out, uint64_t prefix_size) {
+    if (!ctx) return SMR_ERR_INVALID_CONFIG;
+    if (!ref_path || !index_dir || !*index_dir) {
+        set_error(ctx, SMR_ERR_INVALID_CONFIG, "ref_path or index_dir is NULL or empty");
+        return SMR_ERR_INVALID_CONFIG;
+    }
+    if (!file_exists(ref_path)) {
+        set_error(ctx, SMR_ERR_IO, "reference file not found: %s", ref_path);
+        return SMR_ERR_IO;
+    }
+    if (file_is_empty(ref_path)) {
+        set_error(ctx, SMR_ERR_IO, "reference file is empty: %s", ref_path);
+        return SMR_ERR_IO;
+    }
+    const std::string prefix = index_prefix(ref_path, index_dir);
+    if (prefix_out && prefix.size() >= prefix_size) {
+        set_error(ctx, SMR_ERR_INVALID_CONFIG, "prefix_size %llu is too small for %s",
+                  (unsigned long long)prefix_size, prefix.c_str());
+        return SMR_ERR_INVALID_CONFIG;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(index_dir, ec);
+    if (ec) {
+        set_error(ctx, SMR_ERR_IO, "failed to create %s: %s", index_dir, ec.message().c_str());
+        return SMR_ERR_IO;
+    }
+    /* The Index constructor keeps whatever index files it finds, so files of
+     * another reference with the same file name would pass for this one. */
+    const auto stem = std::filesystem::path(prefix).filename().generic_string() + ".";
+    for (const auto &entry : std::filesystem::directory_iterator(index_dir, ec)) {
+        if (entry.path().filename().generic_string().compare(0, stem.size(), stem) == 0) {
+            set_error(ctx, SMR_ERR_INVALID_CONFIG, "%s exists already: remove the index of %s from %s to rebuild it",
+                      entry.path().generic_string().c_str(), ref_path, index_dir);
+            return SMR_ERR_INVALID_CONFIG;
+        }
+    }
+    if (ec) {
+        set_error(ctx, SMR_ERR_IO, "failed to list %s: %s", index_dir, ec.message().c_str());
+        return SMR_ERR_IO;
+    }
+
+    /* Building logs and may print; serialized like the runs (FdRedirectGuard). */
+    std::lock_guard<std::mutex> run_lock(g_run_mutex);
+    LogRouteGuard loguard(ctx->config.log_callback, ctx->config.log_user_data);
+    FdRedirectGuard fdguard;
+    try {
+        auto args = read_only_argv(ctx->config, ref_path, index_dir);
+        std::vector<char *> argv_ptrs;
+        for (auto &a : args) argv_ptrs.push_back(const_cast<char *>(a.c_str()));
+        argv_ptrs.push_back(nullptr);
+        Runopts opts(static_cast<int>(argv_ptrs.size() - 1), argv_ptrs.data(), false);
+        Index index(opts); /* builds it: no index file was there */
+    } catch (const smr_exit_requested &) {
+        set_error(ctx, SMR_ERR_INVALID_CONFIG, "unexpected --help/--version in library context");
+        return SMR_ERR_INVALID_CONFIG;
+    } catch (const std::exception &e) {
+        set_error(ctx, SMR_ERR_INDEX, "%s", e.what());
+        return SMR_ERR_INDEX;
+    } catch (...) {
+        set_error(ctx, SMR_ERR_INDEX, "unknown exception in smr_index_build");
+        return SMR_ERR_INDEX;
+    }
+
+    if (prefix_out) memcpy(prefix_out, prefix.c_str(), prefix.size() + 1);
+    set_error(ctx, SMR_OK, "");
+    return SMR_OK;
 }
 
 int smr_run_seqs_with_index(smr_index_t *idx,
@@ -1237,8 +1434,11 @@ void smr_index_free(smr_index_t *idx) {
      * Refstats / Runopts. */
     if (idx->kvdb) {
         idx->kvdb.reset();
-        std::error_code ec;
-        std::filesystem::remove_all(idx->opts->kvdbdir, ec);
+        /* a read-only handle's kvdbdir is the index directory */
+        if (!idx->read_only) {
+            std::error_code ec;
+            std::filesystem::remove_all(idx->opts->kvdbdir, ec);
+        }
     }
     idx->refstats.reset();
     idx->index.reset();

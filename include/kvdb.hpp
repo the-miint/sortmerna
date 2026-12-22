@@ -37,6 +37,8 @@ along with SortMeRNA. If not, see <http://www.gnu.org/licenses/>.
 #pragma once
 
 #include <functional>
+#include <map>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,6 +53,9 @@ namespace sortmerna {
 class KeyValueDatabase {
 public:
 	KeyValueDatabase(std::string const &kvdbPath);
+	// In memory: nothing is written to disk, and the contents go with the
+	// object. flush_wal() does nothing.
+	KeyValueDatabase();
 	~KeyValueDatabase() { delete kvdb; }
 
 	void put(std::string key, std::string val);
@@ -70,8 +75,11 @@ public:
 	void flush_wal();
 	int clear(std::string dbPath);
 private:
-	rocksdb::DB* kvdb;
+	rocksdb::DB* kvdb = nullptr; // null in memory
 	rocksdb::Options options;
+	// In memory. Ordered, for iter_prefix and delete_prefix.
+	std::map<std::string, std::string> mem;
+	std::mutex mem_mutex;
 };
 
 } // namespace sortmerna

@@ -56,6 +56,8 @@ KeyValueDatabase::KeyValueDatabase(std::string const &kvdbPath)
 		SMR_THROW("Failed to open key-value database at ", kvdbPath, ": ", s.ToString());
 }
 
+KeyValueDatabase::KeyValueDatabase() {}
+
 /*
  * Remove database files from the given location
  */
@@ -66,11 +68,21 @@ int KeyValueDatabase::clear(std::string dbpath)
 
 void KeyValueDatabase::put(std::string key, std::string val)
 {
+	if (!kvdb) {
+		std::lock_guard<std::mutex> lk(mem_mutex);
+		mem[std::move(key)] = std::move(val);
+		return;
+	}
 	rocksdb::Status s = kvdb->Put(rocksdb::WriteOptions(), key, val);
 }
 
 std::string KeyValueDatabase::get(std::string key)
 {
+	if (!kvdb) {
+		std::lock_guard<std::mutex> lk(mem_mutex);
+		auto it = mem.find(key);
+		return it == mem.end() ? std::string() : it->second;
+	}
 	std::string val;
 	rocksdb::Status s = kvdb->Get(rocksdb::ReadOptions(), key, &val);
 	return val;
@@ -78,6 +90,10 @@ std::string KeyValueDatabase::get(std::string key)
 
 bool KeyValueDatabase::has(const std::string& key)
 {
+	if (!kvdb) {
+		std::lock_guard<std::mutex> lk(mem_mutex);
+		return mem.count(key) > 0;
+	}
 	std::string val;
 	rocksdb::Status s = kvdb->Get(rocksdb::ReadOptions(), key, &val);
 	return s.ok();
@@ -85,11 +101,22 @@ bool KeyValueDatabase::has(const std::string& key)
 
 void KeyValueDatabase::del(const std::string& key)
 {
+	if (!kvdb) {
+		std::lock_guard<std::mutex> lk(mem_mutex);
+		mem.erase(key);
+		return;
+	}
 	kvdb->Delete(rocksdb::WriteOptions(), key);
 }
 
 void KeyValueDatabase::put_batch(const std::vector<std::pair<std::string, std::string>>& kvs)
 {
+	if (!kvdb) {
+		std::lock_guard<std::mutex> lk(mem_mutex);
+		for (const auto& kv : kvs)
+			mem[kv.first] = kv.second;
+		return;
+	}
 	rocksdb::WriteBatch batch;
 	for (const auto& kv : kvs) {
 		batch.Put(kv.first, kv.second);
@@ -100,6 +127,20 @@ void KeyValueDatabase::put_batch(const std::vector<std::pair<std::string, std::s
 void KeyValueDatabase::iter_prefix(const std::string& prefix,
                                    const std::function<bool(const std::string&, const std::string&)>& fn)
 {
+	if (!kvdb) {
+		// Copied out so fn runs unlocked and may write to this database.
+		std::vector<std::pair<std::string, std::string>> hits;
+		{
+			std::lock_guard<std::mutex> lk(mem_mutex);
+			for (auto it = mem.lower_bound(prefix);
+			     it != mem.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
+				hits.push_back(*it);
+		}
+		for (const auto& kv : hits)
+			if (!fn(kv.first, kv.second))
+				break;
+		return;
+	}
 	std::unique_ptr<rocksdb::Iterator> it(kvdb->NewIterator(rocksdb::ReadOptions()));
 	for (it->Seek(prefix); it->Valid(); it->Next()) {
 		auto key = it->key();
@@ -115,6 +156,13 @@ void KeyValueDatabase::iter_prefix(const std::string& prefix,
 
 void KeyValueDatabase::delete_prefix(const std::string& prefix)
 {
+	if (!kvdb) {
+		std::lock_guard<std::mutex> lk(mem_mutex);
+		auto it = mem.lower_bound(prefix);
+		while (it != mem.end() && it->first.compare(0, prefix.size(), prefix) == 0)
+			it = mem.erase(it);
+		return;
+	}
 	std::unique_ptr<rocksdb::Iterator> it(kvdb->NewIterator(rocksdb::ReadOptions()));
 	rocksdb::WriteBatch batch;
 	for (it->Seek(prefix); it->Valid(); it->Next()) {
@@ -128,6 +176,8 @@ void KeyValueDatabase::delete_prefix(const std::string& prefix)
 
 void KeyValueDatabase::flush_wal()
 {
+	if (!kvdb)
+		return;
 	// Sync the WAL only; we don't need a memtable flush here. After this call,
 	// every Put issued earlier from any thread is durable on disk.
 	kvdb->FlushWAL(/*sync=*/true);
